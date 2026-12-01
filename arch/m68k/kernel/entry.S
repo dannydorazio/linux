@@ -200,6 +200,31 @@ do_trace_exit:
 	jra	.Lret_from_exception
 
 ENTRY(system_call)
+#ifndef CONFIG_COLDFIRE
+	/*
+	 * glibc reads the thread pointer with get_thread_area, which on
+	 * m68k is how thread-local variables (errno among them) are found,
+	 * so it is by far the most frequent system call.  Return it without
+	 * building pt_regs unless the call is traced or filtered.  Pending
+	 * work (signals, rescheduling) is left to the next interrupt or
+	 * system call.  Only %d0 changes, as for any system call.
+	 */
+	cmpl	#__NR_get_thread_area,%d0
+	jne	2f
+	movel	%a0,%sp@-
+	movel	%sp,%d0
+	andl	#-THREAD_SIZE,%d0
+	movel	%d0,%a0
+	movew	%a0@(TINFO_FLAGS+2),%d0
+	andw	#_TIF_SYSCALL_TRACE+_TIF_SECCOMP+_TIF_DELAYED_TRACE,%d0
+	jne	1f
+	movel	%a0@(TINFO_TP_VALUE),%d0
+	movel	%sp@+,%a0
+	rte
+1:	movel	%sp@+,%a0
+	movel	#__NR_get_thread_area,%d0
+2:
+#endif
 	SAVE_ALL_SYS
 
 	GET_CURRENT(%d1)
@@ -213,7 +238,7 @@ ENTRY(system_call)
 	jmi	do_trace_entry
 	| seccomp filter active?
 	btst	#5,%a1@(TINFO_FLAGS+2)
-	bnes	do_trace_entry
+	jne	do_trace_entry
 	cmpl	#NR_syscalls,%d0
 	jcc	badsys
 syscall:
