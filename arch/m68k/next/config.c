@@ -419,6 +419,14 @@ static int __init next_platform_init(void)
 	platform_device_register(&scc_a_pdev);
 	platform_device_register(&scc_b_pdev);
 
+	/*
+	 * paging_init() sets min_low_pfn to the end of the kernel, and the
+	 * DMA mapping code then refuses pages below it, such as the freed
+	 * init memory, which the SCSI driver may DMA to straight (the virt
+	 * machine has the same problem).  Memory starts at bank 0.
+	 */
+	min_low_pfn = PFN_DOWN(m68k_memory[0].addr);
+
 	next_esp_rsrcs[0] = DEFINE_RES_MEM(NEXT_IO_PADDR + bmap +
 					   NEXT_SCSI_OFFSET, 0x22);
 	platform_device_register_simple("next_esp", -1, next_esp_rsrcs,
