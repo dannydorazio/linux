@@ -8,10 +8,13 @@
 #include <asm/module.h>
 
 /*
- * We don't need to check for alignment etc.
+ * The 68040 and 68060 copy and clear pages with move16, which moves a
+ * 16-byte line at a time in burst transfers.  Kernels that also support
+ * the 68020/030 choose at run time.  We don't need to check for alignment
+ * etc.
  */
-#ifdef CPU_M68040_OR_M68060_ONLY
-static inline void copy_page(void *to, void *from)
+#ifdef CPU_M68040_OR_M68060
+static inline void copy_page_move16(void *to, void *from)
 {
 	unsigned long tmp;
 
@@ -22,10 +25,11 @@ static inline void copy_page(void *to, void *from)
 			     ".chip 68k\n\t"
 			     "dbra  %2,1b\n\t"
 			     : "=a" (to), "=a" (from), "=d" (tmp)
-			     : "0" (to), "1" (from), "2" (PAGE_SIZE / 32 - 1));
+			     : "0" (to), "1" (from), "2" (PAGE_SIZE / 32 - 1)
+			     : "memory");
 }
 
-static inline void clear_page(void *page)
+static inline void clear_page_move16(void *page)
 {
 	unsigned long tmp;
 	unsigned long *sp = page;
@@ -44,9 +48,30 @@ static inline void clear_page(void *page)
 			     "dbra   %1,1b\n\t"
 			     : "=a" (sp), "=d" (tmp)
 			     : "a" (page), "0" (sp),
-			       "1" ((PAGE_SIZE - 16) / 16 - 1));
+			       "1" ((PAGE_SIZE - 16) / 16 - 1)
+			     : "memory");
+}
+#endif
+
+#ifdef CPU_M68040_OR_M68060_ONLY
+#define copy_page(to, from)	copy_page_move16((to), (from))
+#define clear_page(page)	clear_page_move16(page)
+#elif defined(CPU_M68040_OR_M68060)
+static inline void copy_page(void *to, void *from)
+{
+	if (CPU_IS_040_OR_060)
+		copy_page_move16(to, from);
+	else
+		__builtin_memcpy(to, from, PAGE_SIZE);
 }
 
+static inline void clear_page(void *page)
+{
+	if (CPU_IS_040_OR_060)
+		clear_page_move16(page);
+	else
+		__builtin_memset(page, 0, PAGE_SIZE);
+}
 #else
 #define clear_page(page)	memset((page), 0, PAGE_SIZE)
 #define copy_page(to,from)	memcpy((to), (from), PAGE_SIZE)
