@@ -5,9 +5,10 @@
  * The NeXT machines have an NCR 53C90A behind a small DMA interface whose
  * control register sits right after the chip's registers.  Data phases
  * whose length is a multiple of 16 bytes (the DMA burst size) go through
- * the SCSI channel of the NeXT DMA controller, using a bounce buffer so
- * that start and end are suitably aligned.  Everything else uses
- * programmed I/O through the FIFO.
+ * the SCSI channel of the NeXT DMA controller: straight to or from the
+ * buffer when it starts on a 16-byte boundary (block I/O always does), or
+ * else through a bounce buffer.  Everything else uses programmed I/O
+ * through the FIFO.
  */
 
 #include <linux/delay.h>
@@ -50,6 +51,9 @@ struct next_esp {
 	dma_addr_t	bounce_dma;
 	void		*read_dst;	/* where to copy DMA-ed data to */
 	u32		read_len;
+	dma_addr_t	map_dma;	/* buffer mapped for direct DMA */
+	u32		map_len;	/* 0: none */
+	enum dma_data_direction map_dir;
 	bool		dma_active;
 };
 
@@ -89,6 +93,11 @@ static void next_esp_dma_stop(struct esp *esp)
 		       NEXT_DMACSR_RESET | NEXT_DMACSR_CLRCOMPLETE);
 	next_dma_write(NEXT_DMA_SCSI_CSR, 0, 0);
 	writeb(DCTL_CLK_16MHZ | DCTL_INTENB, esp->regs + NEXT_ESP_DCTL);
+	if (nesp->map_len) {
+		dma_unmap_single(esp->dev, nesp->map_dma, nesp->map_len,
+				 nesp->map_dir);
+		nesp->map_len = 0;
+	}
 	nesp->dma_active = false;
 	nesp->read_dst = NULL;
 }
@@ -105,6 +114,7 @@ static void next_esp_send_dma_cmd(struct esp *esp, u32 addr, u32 esp_count,
 {
 	struct next_esp *nesp = to_next_esp(esp);
 	u32 dir = write ? NEXT_DMACSR_SETREAD : 0;
+	dma_addr_t dma;
 
 	/*
 	 * Only data transfers whose length is a whole number of bursts go
@@ -118,21 +128,42 @@ static void next_esp_send_dma_cmd(struct esp *esp, u32 addr, u32 esp_count,
 		return;
 	}
 
-	/* "write" means from the device into memory */
-	if (write) {
-		nesp->read_dst = (void *)addr;
-		nesp->read_len = esp_count;
-	} else {
-		memcpy(nesp->bounce, (void *)addr, esp_count);
+	/*
+	 * A buffer that starts on a 16-byte boundary (whole cache lines,
+	 * since the length is a multiple of 16 too) is the target of the DMA
+	 * itself; others go through the bounce buffer.  "write" means from
+	 * the device into memory.
+	 */
+	if (WARN_ON_ONCE(nesp->map_len)) {
+		dma_unmap_single(esp->dev, nesp->map_dma, nesp->map_len,
+				 nesp->map_dir);
+		nesp->map_len = 0;
+	}
+	if (!(addr % NEXT_ESP_DMA_ALIGN)) {
+		nesp->map_dir = write ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+		dma = dma_map_single(esp->dev, (void *)addr, esp_count,
+				     nesp->map_dir);
+		if (!dma_mapping_error(esp->dev, dma)) {
+			nesp->map_dma = dma;
+			nesp->map_len = esp_count;
+		}
+	}
+	if (!nesp->map_len) {
+		dma = nesp->bounce_dma;
+		if (write) {
+			nesp->read_dst = (void *)addr;
+			nesp->read_len = esp_count;
+		} else {
+			memcpy(nesp->bounce, (void *)addr, esp_count);
+		}
 	}
 	esp->send_cmd_error = 0;
 	nesp->dma_active = true;
 
 	next_dma_write(NEXT_DMA_SCSI_CSR, 0,
 		       NEXT_DMACSR_RESET | next_dma_initbuf() | dir);
-	next_dma_write(NEXT_DMA_SCSI_CSR, NEXT_DMA_NEXT, nesp->bounce_dma);
-	next_dma_write(NEXT_DMA_SCSI_CSR, NEXT_DMA_LIMIT,
-		       nesp->bounce_dma + esp_count);
+	next_dma_write(NEXT_DMA_SCSI_CSR, NEXT_DMA_NEXT, dma);
+	next_dma_write(NEXT_DMA_SCSI_CSR, NEXT_DMA_LIMIT, dma + esp_count);
 	next_dma_write(NEXT_DMA_SCSI_CSR, 0, NEXT_DMACSR_SETENABLE | dir);
 
 	writeb(DCTL_CLK_16MHZ | DCTL_INTENB | DCTL_DMAMODE |
@@ -198,7 +229,14 @@ static int next_esp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	host->max_id = 8;
-	host->dma_boundary = PAGE_SIZE - 1;
+	/*
+	 * Each scatterlist segment is a data phase of its own, with an
+	 * interrupt at its end, so segments may span pages (physically
+	 * contiguous ones, such as a large folio's).  The DMA controller's
+	 * address registers have 32 bits; a segment longer than the 16-bit
+	 * transfer count is split by next_esp_dma_length_limit().
+	 */
+	host->max_segment_size = SZ_64K;
 	/*
 	 * The DMA engine moves less than 64 KB at a time anyway.  Larger
 	 * commands would also make the block layer read ahead twice the
