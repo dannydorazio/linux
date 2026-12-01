@@ -63,6 +63,12 @@ KBUILD_CFLAGS += $(cpuflags-y)
 
 KBUILD_CFLAGS += -pipe -ffreestanding
 
+# GCC 14's fold-mem-offsets pass miscompiles lib/maple_tree.c at -O2: its
+# self-test (CONFIG_TEST_MAPLE_TREE) loops forever.  GCC 13, 15 and 16 pass.
+ifeq ($(call gcc-min-version, 140000)$(call gcc-min-version, 150000),y)
+KBUILD_CFLAGS += -fno-fold-mem-offsets
+endif
+
 ifdef CONFIG_MMU
 KBUILD_CFLAGS += -ffixed-a2
 else
